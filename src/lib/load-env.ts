@@ -17,6 +17,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 const AI_KEYS = [
+  "gemini",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GEMINI_API_KEY_BACKUP",

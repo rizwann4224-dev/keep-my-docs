@@ -18,7 +18,7 @@ export function isKeyLimitStatus(status: number): boolean {
 /** All configured Gemini keys, original first, without duplicates. */
 export function configuredGeminiKeys(): string[] {
   const keys = [
-    readServerKey("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    readServerKey("GOOGLE_API_KEY", "GEMINI_API_KEY", "gemini"),
     readServerKey("GEMINI_API_KEY_BACKUP"),
   ].filter((k): k is string => !!k);
   return [...new Set(keys)];

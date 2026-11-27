@@ -35,6 +35,13 @@ import {
   preferredGeminiModel,
 } from "@/lib/load-env";
 import {
+  isKeyLimitStatus,
+  keyLabel,
+  markGeminiKeyHealthy,
+  markGeminiKeyLimited,
+  orderedGeminiKeys,
+} from "@/lib/gemini-keys";
+import {
   isClassificationComplete,
   shouldPersistVerdict,
   stripMarkers,
@@ -903,6 +910,9 @@ export const Route = createFileRoute("/api/study")({
 
               const retryAfter = res.headers.get("retry-after");
               googleError = await describeHttpFailure(`Gemini fallback (${model})`, res);
+              console.error(
+                `[study] Gemini ${keyLabel(googleKey)} key returned HTTP ${res.status} for ${model}`,
+              );
               // A limit / quota hit on this key: park it and move straight to the
               // backup key (same model first). The original key is retried on a
               // later request once its cooldown passes.
