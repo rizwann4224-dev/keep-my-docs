@@ -143,9 +143,17 @@ const ACQUIRE_DEADLINE_MS = 180_000;
 
 /** Short, human-readable description of a failed provider response, including
  *  the provider's own error body so the real cause is visible to the user. */
+async function readHttpFailureBody(res: Response): Promise<string> {
+  return (await res.text().catch(() => "")).trim().slice(0, 1000);
+}
+
+function formatHttpFailure(label: string, status: number, body: string): string {
+  return `${label}: HTTP ${status}${body ? ` — ${body.slice(0, 240)}` : ""}`;
+}
+
 async function describeHttpFailure(label: string, res: Response): Promise<string> {
-  const body = (await res.text().catch(() => "")).trim().slice(0, 240);
-  return `${label}: HTTP ${res.status}${body ? ` — ${body}` : ""}`;
+  const body = await readHttpFailureBody(res);
+  return formatHttpFailure(label, res.status, body);
 }
 
 const Body = z.object({
@@ -746,10 +754,10 @@ export const Route = createFileRoute("/api/study")({
           }
           for (const [keyIndex, googleKey] of geminiKeys.entries()) {
             if (upstream) break;
-            const isLastKey = keyIndex === geminiKeys.length - 1;
             console.error(
               `[study] trying Gemini with the ${keyLabel(googleKey)} key`,
             );
+            let keyLimited = false;
             const googleChain =
               data.mode === "mark" || data.mode === "challenge"
                 ? GOOGLE_MODEL_CHAIN_MARK
@@ -812,7 +820,15 @@ export const Route = createFileRoute("/api/study")({
                   timeoutMs,
                 );
                 if (!res.ok) {
-                  googleError = await describeHttpFailure(`Gemini fallback (${model})`, res);
+                  const detail = await readHttpFailureBody(res);
+                  googleError = formatHttpFailure(`Gemini fallback (${model})`, res.status, detail);
+                  if (isKeyLimitStatus(res.status, detail)) {
+                    markGeminiKeyLimited(googleKey, res.headers.get("retry-after"));
+                    keyLimited = true;
+                    console.error(
+                      `[study] Gemini ${keyLabel(googleKey)} key returned HTTP ${res.status} for ${model}`,
+                    );
+                  }
                   return null;
                 }
                 const json = (await res.json()) as {
@@ -882,6 +898,8 @@ export const Route = createFileRoute("/api/study")({
                   if (once) {
                     res = once;
                     usedNonStream = true;
+                  } else if (keyLimited) {
+                    break;
                   } else {
                     continue; // next model
                   }
@@ -908,25 +926,21 @@ export const Route = createFileRoute("/api/study")({
                 break;
               }
 
-              const retryAfter = res.headers.get("retry-after");
-              googleError = await describeHttpFailure(`Gemini fallback (${model})`, res);
+              const detail = await readHttpFailureBody(res);
+              googleError = formatHttpFailure(`Gemini fallback (${model})`, res.status, detail);
               console.error(
                 `[study] Gemini ${keyLabel(googleKey)} key returned HTTP ${res.status} for ${model}`,
               );
-              // A limit / quota hit on this key: park it and move straight to the
-              // backup key (same model first). The original key is retried on a
-              // later request once its cooldown passes.
-              if (isKeyLimitStatus(res.status)) {
-                markGeminiKeyLimited(googleKey, retryAfter);
-                if (!isLastKey) break;
+              // A limit, authentication failure, or invalid key: park it and move
+              // straight to the next configured key. The primary is retried after
+              // its cooldown, and a successful call clears the parked state.
+              if (isKeyLimitStatus(res.status, detail)) {
+                markGeminiKeyLimited(googleKey, res.headers.get("retry-after"));
+                break;
               }
               // Keep walking the chain on per-model problems (404 unknown id,
-              // 400 bad config, 429/503 transient). Only stop on auth / hard
-              // client errors that every model will also hit (401/403).
-              if (res.status === 401 || res.status === 403) break;
-              if (res.status === 429 || res.status === 503) {
-                await new Promise((r) => setTimeout(r, 800));
-              }
+              // 400 bad config). A key-level failure above never wastes calls on
+              // other models using the same unavailable key.
               // Everything else (404/400/5xx): try the next model.
             }
           }
@@ -1194,7 +1208,7 @@ export const Route = createFileRoute("/api/study")({
           // quota/rate status, and the message reports the actual failures of the
           // gateway AND the configured fallbacks, so "GEMINI_API_KEY is set but
           // still failing" is visible instead of a blanket "unavailable".
-          const hasGemini = !!readKey("GOOGLE_API_KEY", "GEMINI_API_KEY");
+          const hasGemini = orderedGeminiKeys().length > 0;
           const hasGroq = !!readKey("GROQ_API_KEY");
           const hasGrok = !!readKey("GROK_API_KEY", "XAI_API_KEY");
           const reasons = [

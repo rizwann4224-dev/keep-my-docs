@@ -10,9 +10,13 @@ import { readServerKey } from "@/lib/load-env";
 const DEFAULT_COOLDOWN_MS = 60_000;
 const limitedUntil = new Map<string, number>();
 
-/** Statuses that mean "this key is out of allowance right now" — switch key. */
-export function isKeyLimitStatus(status: number): boolean {
-  return status === 429 || status === 403 || status === 401 || status === 503;
+/** Statuses that mean "this key is unavailable right now" — switch key. */
+export function isKeyLimitStatus(status: number, body = ""): boolean {
+  if (status === 429 || status === 403 || status === 401 || status === 503) return true;
+  if (status !== 400) return false;
+  return /\bAPI_KEY_INVALID\b|api[\s_-]?key.{0,80}(?:invalid|not valid|expired|revoked|unauthorized)|(?:invalid|not valid|expired|revoked).{0,30}api[\s_-]?key/i.test(
+    body,
+  );
 }
 
 /** All configured Gemini keys, original first, without duplicates. */
@@ -38,8 +42,14 @@ export function orderedGeminiKeys(now = Date.now()): string[] {
 
 /** Park a key after a limit hit. Honors Retry-After (seconds) when given. */
 export function markGeminiKeyLimited(key: string, retryAfter?: string | null, now = Date.now()) {
-  const seconds = retryAfter ? Number.parseInt(retryAfter, 10) : NaN;
-  const ms = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_COOLDOWN_MS;
+  const value = retryAfter?.trim() ?? "";
+  const seconds = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN;
+  const retryDate = Number.isFinite(seconds) ? NaN : Date.parse(value);
+  const ms = Number.isFinite(seconds) && seconds > 0
+    ? seconds * 1000
+    : Number.isFinite(retryDate) && retryDate > now
+      ? retryDate - now
+      : DEFAULT_COOLDOWN_MS;
   limitedUntil.set(key, now + ms);
 }
 
