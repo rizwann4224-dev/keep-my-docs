@@ -98,10 +98,10 @@ test("a stream that dropped mid-answer is not saved even when the text looks fin
 });
 
 test("an empty answer is not saved and is not reported as an interruption", () => {
-  assert.deepEqual(shouldPersistVerdict({ mode: "ask", text: "   ", streamCompleted: true }), {
-    persist: false,
-    reason: "no text was produced",
-  });
+  const result = shouldPersistVerdict({ mode: "ask", text: "   ", streamCompleted: true });
+  assert.equal(result.persist, false);
+  assert.equal(result.reason, "no text was produced");
+  assert.equal(result.marker, INCOMPLETE_MARKER, "an empty stream must be visible as a failed run");
 });
 
 test("output that stops inside a table row or right after a heading is incomplete", () => {

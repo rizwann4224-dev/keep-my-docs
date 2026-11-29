@@ -119,7 +119,11 @@ export function shouldPersistVerdict(input: {
   quotaFailure?: boolean | undefined;
 }): PersistDecision {
   if (!input.text.trim()) {
-    return { persist: false, reason: "no text was produced" };
+    return {
+      persist: false,
+      reason: "no text was produced",
+      marker: input.quotaFailure ? QUOTA_MARKER : INCOMPLETE_MARKER,
+    };
   }
   // Insights and classification are derived reports, never attempts: storing them
   // as qa_entries would pollute the history the next classification reads.

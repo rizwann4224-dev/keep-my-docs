@@ -22,8 +22,12 @@ export function isKeyLimitStatus(status: number, body = ""): boolean {
 /** All configured Gemini keys, original first, without duplicates. */
 export function configuredGeminiKeys(): string[] {
   const keys = [
-    readServerKey("GOOGLE_API_KEY", "GEMINI_API_KEY", "gemini"),
+    // Keep the intended primary/backup pair first. Older alias secrets must
+    // not silently shadow the current primary key when both are configured.
+    readServerKey("GEMINI_API_KEY"),
     readServerKey("GEMINI_API_KEY_BACKUP"),
+    readServerKey("GOOGLE_API_KEY"),
+    readServerKey("gemini"),
   ].filter((k): k is string => !!k);
   return [...new Set(keys)];
 }
