@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   configuredGeminiKeys,
+  continuationGeminiKeys,
   markGeminiKeyHealthy,
   markGeminiKeyLimited,
   orderedGeminiKeys,
@@ -48,5 +49,35 @@ test("a limited primary yields to the backup and returns to first place after co
     assert.equal(orderedGeminiKeys(now + 60_001)[0], "primary-test-key");
     markGeminiKeyHealthy("primary-test-key");
     assert.equal(orderedGeminiKeys(now + 2)[0], "primary-test-key");
+  });
+});
+
+test("continuation prefers the active key unless its response was empty", () => {
+  withGeminiEnv(() => {
+    assert.deepEqual(continuationGeminiKeys("primary-test-key"), [
+      "primary-test-key",
+      "backup-test-key",
+      "legacy-google-test-key",
+      "legacy-gemini-test-key",
+    ]);
+    assert.deepEqual(continuationGeminiKeys("primary-test-key", false), [
+      "backup-test-key",
+      "legacy-google-test-key",
+      "legacy-gemini-test-key",
+      "primary-test-key",
+    ]);
+  });
+});
+
+test("a cooling-down key is never promoted ahead of a ready continuation key", () => {
+  withGeminiEnv(() => {
+    const now = 1_000;
+    markGeminiKeyLimited("primary-test-key", undefined, now);
+    assert.deepEqual(continuationGeminiKeys("primary-test-key", true, now + 1), [
+      "backup-test-key",
+      "legacy-google-test-key",
+      "legacy-gemini-test-key",
+      "primary-test-key",
+    ]);
   });
 });

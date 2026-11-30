@@ -35,6 +35,7 @@ import {
   preferredGeminiModel,
 } from "@/lib/load-env";
 import {
+  continuationGeminiKeys,
   isKeyLimitStatus,
   keyLabel,
   markGeminiKeyHealthy,
@@ -42,6 +43,7 @@ import {
   orderedGeminiKeys,
 } from "@/lib/gemini-keys";
 import {
+  INCOMPLETE_MARKER,
   isClassificationComplete,
   shouldPersistVerdict,
   stripMarkers,
@@ -1310,7 +1312,15 @@ export const Route = createFileRoute("/api/study")({
 
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
-            const reader = upstream.body!.getReader();
+            const upstreamBody = upstream.body;
+            if (!upstreamBody) {
+              controller.enqueue(
+                encoder.encode(`${INCOMPLETE_MARKER} (the model returned no response stream)`),
+              );
+              controller.close();
+              return;
+            }
+            const reader = upstreamBody.getReader();
             let streamError: string | null = null;
             let sawDone = false;
             let finishReason: string | null = null;
@@ -1350,108 +1360,233 @@ export const Route = createFileRoute("/api/study")({
                     finishReason = finishFromPayload(payload) ?? finishReason;
                   }
                 }
+                buffer += decoder.decode();
+                const trailing = buffer.trim();
+                if (trailing.startsWith("data:")) {
+                  const payload = trailing.slice(5).trim();
+                  if (payload === "[DONE]") sawDone = true;
+                  else {
+                    const delta = deltaFromPayload(source, payload);
+                    if (delta) {
+                      full += delta;
+                      controller.enqueue(encoder.encode(delta));
+                    }
+                    finishReason = finishFromPayload(payload) ?? finishReason;
+                  }
+                }
               } // end SSE branch
             } catch (error) {
               streamError =
                 error instanceof Error ? error.message : "the stream ended unexpectedly";
+              if (source === "google" && servedGoogleKey) {
+                markGeminiKeyLimited(servedGoogleKey);
+              }
             }
-            // Auto-continue: when the answer was cut off (output cap reached, or the
-            // connection dropped after text arrived), ask Gemini to carry on from
-            // the exact point it stopped, so the user gets the complete answer.
-            try {
-              const contKey = readServerKey("GOOGLE_API_KEY", "GEMINI_API_KEY");
-              const contModel =
-                source === "google" || source === "google-plain"
-                  ? servedModel
-                  : data.mode === "mark" || data.mode === "challenge"
-                    ? GOOGLE_MODEL_CHAIN_MARK[0]
-                    : GOOGLE_MODEL_CHAIN[0];
-              for (
-                let round = 0;
-                round < 4 &&
-                contKey &&
-                contModel &&
-                full.trim().length > 0 &&
-                (isTruncatedFinish(finishReason) || streamError !== null);
-                round++
-              ) {
-                const res = await fetch(
-                  `https://generativelanguage.googleapis.com/v1beta/models/${contModel}:streamGenerateContent?alt=sse`,
-                  {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json", "x-goog-api-key": contKey },
-                    body: JSON.stringify({
-                      systemInstruction: { parts: [{ text: system }] },
-                      contents: [
-                        ...priorMessages.map((m) => ({
-                          role: m.role === "assistant" ? "model" : "user",
-                          parts: [{ text: m.content }],
-                        })),
-                        { role: "user", parts: [{ text: userContent }] },
-                        { role: "model", parts: [{ text: full }] },
-                        {
-                          role: "user",
-                          parts: [
-                            {
-                              text: "Your previous reply was cut off. Continue EXACTLY from the last character you wrote — do not repeat anything, do not restart, do not add a preamble. Finish every remaining part, table and section in the same format.",
-                            },
-                          ],
+            // Auto-continue token-limited or interrupted output. Empty replies are
+            // retried on another configured key before the originally used key.
+            const recoveryModels =
+              data.mode === "mark" || data.mode === "challenge"
+                ? GOOGLE_MODEL_CHAIN_MARK
+                : GOOGLE_MODEL_CHAIN;
+            const continuationModels =
+              (source === "google" || source === "google-plain") && servedModel
+                ? [servedModel, ...recoveryModels.filter((model) => model !== servedModel)]
+                : recoveryModels;
+            const continuationDeadline = Date.now() + ACQUIRE_DEADLINE_MS;
+            for (
+              let round = 0;
+              round < 4 &&
+              orderedGeminiKeys().length > 0 &&
+              (isTruncatedFinish(finishReason) ||
+                streamError !== null ||
+                !full.trim() ||
+                (source === "google" && !sawDone && !finishReason));
+              round++
+            ) {
+              const keys = continuationGeminiKeys(
+                servedGoogleKey || undefined,
+                full.trim().length > 0,
+              );
+              let roundCompleted = false;
+              for (const continuationKey of keys) {
+                if (Date.now() >= continuationDeadline) break;
+                for (const contModel of continuationModels) {
+                  const remaining = continuationDeadline - Date.now();
+                  if (remaining <= 0) break;
+                  let res: Response;
+                  try {
+                    res = await fetchWithTimeout(
+                      `https://generativelanguage.googleapis.com/v1beta/models/${contModel}:streamGenerateContent?alt=sse`,
+                      {
+                        method: "POST",
+                        headers: {
+                          "Content-Type": "application/json",
+                          "x-goog-api-key": continuationKey,
                         },
-                      ],
-                      generationConfig: {
-                        maxOutputTokens: 65536,
-                        ...geminiGenerationConfig(contModel, data.mode),
+                        body: JSON.stringify({
+                          systemInstruction: { parts: [{ text: system }] },
+                          contents: [
+                            ...priorMessages.map((m) => ({
+                              role: m.role === "assistant" ? "model" : "user",
+                              parts: [{ text: m.content }],
+                            })),
+                            { role: "user", parts: [{ text: userContent }] },
+                            ...(full.trim()
+                              ? [
+                                  { role: "model", parts: [{ text: full }] },
+                                  {
+                                    role: "user",
+                                    parts: [
+                                      {
+                                        text: "Your previous reply was cut off. Continue EXACTLY from the last character you wrote — do not repeat anything, do not restart, do not add a preamble. Finish every remaining part, table and section in the same format.",
+                                      },
+                                    ],
+                                  },
+                                ]
+                              : [
+                                  {
+                                    role: "user",
+                                    parts: [
+                                      {
+                                        text: "Your previous attempt returned no answer text. Answer the full question above now, completely and precisely, following all requested requirements.",
+                                      },
+                                    ],
+                                  },
+                                ]),
+                          ],
+                          generationConfig: {
+                            maxOutputTokens: 65536,
+                            ...geminiGenerationConfig(contModel, data.mode),
+                          },
+                        }),
                       },
-                    }),
-                  },
-                );
-                if (!res.ok || !res.body) break;
-                streamError = null;
-                finishReason = null;
-                const r2 = res.body.getReader();
-                let buf2 = "";
-                let added = 0;
-                try {
-                  for (;;) {
-                    const { done, value } = await r2.read();
-                    if (done) break;
-                    buf2 += decoder.decode(value, { stream: true });
-                    const ls = buf2.split("\n");
-                    buf2 = ls.pop() ?? "";
-                    for (const line of ls) {
-                      const t = line.trim();
-                      if (!t.startsWith("data:")) continue;
-                      const payload = t.slice(5).trim();
-                      const delta = deltaFromPayload("google", payload);
-                      if (delta) {
-                        full += delta;
-                        added += delta.length;
-                        controller.enqueue(encoder.encode(delta));
-                      }
-                      finishReason = finishFromPayload(payload) ?? finishReason;
-                    }
+                      Math.min(GEMINI_TIMEOUT_MS, remaining),
+                    );
+                  } catch (error) {
+                    googleError = `Gemini continuation (${contModel}): ${error instanceof Error ? error.message : "timed out or unreachable"}`;
+                    continue;
                   }
-                } catch (error) {
-                  streamError =
-                    error instanceof Error ? error.message : "the stream ended unexpectedly";
+
+                  if (!res.ok || !res.body) {
+                    const detail = await readHttpFailureBody(res);
+                    googleError = formatHttpFailure(
+                      `Gemini continuation (${contModel})`,
+                      res.status,
+                      detail,
+                    );
+                    if (isKeyLimitStatus(res.status, detail)) {
+                      markGeminiKeyLimited(continuationKey, res.headers.get("retry-after"));
+                      break;
+                    }
+                    continue;
+                  }
+
+                  markGeminiKeyHealthy(continuationKey);
+                  const continuationReader = res.body.getReader();
+                  let continuationBuffer = "";
+                  let added = 0;
+                  let responseError: string | null = null;
+                  streamError = null;
+                  finishReason = null;
+                  sawDone = false;
+                  try {
+                    for (;;) {
+                      const { done, value } = await continuationReader.read();
+                      if (done) break;
+                      continuationBuffer += decoder.decode(value, { stream: true });
+                      const lines = continuationBuffer.split("\n");
+                      continuationBuffer = lines.pop() ?? "";
+                      for (const line of lines) {
+                        const trimmed = line.trim();
+                        if (!trimmed.startsWith("data:")) continue;
+                        const payload = trimmed.slice(5).trim();
+                        if (payload === "[DONE]") {
+                          sawDone = true;
+                          continue;
+                        }
+                        const delta = deltaFromPayload("google", payload);
+                        if (delta) {
+                          full += delta;
+                          added += delta.length;
+                          controller.enqueue(encoder.encode(delta));
+                        }
+                        finishReason = finishFromPayload(payload) ?? finishReason;
+                      }
+                    }
+                    continuationBuffer += decoder.decode();
+                    const trailing = continuationBuffer.trim();
+                    if (trailing.startsWith("data:")) {
+                      const payload = trailing.slice(5).trim();
+                      if (payload === "[DONE]") sawDone = true;
+                      else {
+                        const delta = deltaFromPayload("google", payload);
+                        if (delta) {
+                          full += delta;
+                          added += delta.length;
+                          controller.enqueue(encoder.encode(delta));
+                        }
+                        finishReason = finishFromPayload(payload) ?? finishReason;
+                      }
+                    }
+                  } catch (error) {
+                    responseError =
+                      error instanceof Error ? error.message : "the stream ended unexpectedly";
+                  }
+
+                  if (responseError) {
+                    streamError = responseError;
+                    markGeminiKeyLimited(continuationKey);
+                    continue;
+                  }
+                  if (added === 0) {
+                    googleError = `Gemini continuation (${contModel}): empty response`;
+                    markGeminiKeyLimited(continuationKey);
+                    continue;
+                  }
+                  if (!isTruncatedFinish(finishReason) && (finishReason || sawDone)) {
+                    streamError = null;
+                    roundCompleted = true;
+                    break;
+                  }
+                  if (!finishReason && !sawDone) {
+                    streamError = "Gemini continuation ended without a completion signal";
+                    markGeminiKeyLimited(continuationKey);
+                    continue;
+                  }
+                  streamError = null;
+                  roundCompleted = true;
+                  break;
                 }
-                if (added === 0) break;
+                if (roundCompleted) break;
               }
-            } catch (error) {
-              console.error("[study] continuation failed", error);
-            } finally {
-              // Still cut off after continuing → treat as interrupted (no save, visible notice).
-              if (streamError === null && isTruncatedFinish(finishReason)) {
-                streamError = "the answer hit the output limit";
-              }
-              const streamCompleted = streamError === null;
-              const decision = shouldPersistVerdict({
-                mode: data.mode,
-                text: full,
-                streamCompleted,
-                requestedParts: data.parts as MarkPart[] | undefined,
-                quotaFailure: gatewayStatus === 402,
-              });
+              if (!roundCompleted) break;
+            }
+
+            // Never report a Gemini stream as complete without a terminal signal.
+            if (
+              source === "google" &&
+              !sawDone &&
+              !finishReason &&
+              streamError === null
+            ) {
+              streamError = "Gemini did not confirm that the answer finished";
+            }
+            if (!full.trim() && streamError === null) {
+              streamError = "The model returned an empty answer";
+            }
+
+            // Still cut off after continuing → treat as interrupted (no save, visible notice).
+            if (streamError === null && isTruncatedFinish(finishReason)) {
+              streamError = "the answer hit the output limit";
+            }
+            const streamCompleted = streamError === null;
+            const decision = shouldPersistVerdict({
+              mode: data.mode,
+              text: full,
+              streamCompleted,
+              requestedParts: data.parts as MarkPart[] | undefined,
+              quotaFailure: gatewayStatus === 402,
+            });
 
               if (!decision.persist && decision.marker) {
                 // Tell the browser this is not a finished answer. Appended at the
@@ -1504,8 +1639,7 @@ export const Route = createFileRoute("/api/study")({
                   }`,
                 );
               }
-              controller.close();
-            }
+            controller.close();
           },
         });
 

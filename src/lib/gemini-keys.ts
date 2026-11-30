@@ -44,6 +44,25 @@ export function orderedGeminiKeys(now = Date.now()): string[] {
   return [...ready, ...parked];
 }
 
+/**
+ * Order keys for a continuation request. Normally keep the active key first;
+ * after an empty answer, try another configured key before retrying that key.
+ * A key still in cooldown is never promoted ahead of a ready key.
+ */
+export function continuationGeminiKeys(
+  currentKey?: string,
+  preferCurrent = true,
+  now = Date.now(),
+): string[] {
+  const keys = orderedGeminiKeys(now);
+  if (!currentKey || !keys.includes(currentKey)) return keys;
+  if (preferCurrent && keys[0] === currentKey) return keys;
+  if (!preferCurrent) {
+    return [...keys.filter((key) => key !== currentKey), currentKey];
+  }
+  return keys;
+}
+
 /** Park a key after a limit hit. Honors Retry-After (seconds) when given. */
 export function markGeminiKeyLimited(key: string, retryAfter?: string | null, now = Date.now()) {
   const value = retryAfter?.trim() ?? "";
