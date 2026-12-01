@@ -22,6 +22,12 @@ import {
   readServerKey,
   withPreferredModel,
 } from "@/lib/load-env";
+import {
+  isKeyLimitStatus,
+  markGeminiKeyHealthy,
+  markGeminiKeyLimited,
+  orderedGeminiKeys,
+} from "@/lib/gemini-keys";
 
 /**
  * Unified AI caller for the study server functions.
@@ -328,7 +334,7 @@ async function complete(
   mode: ReasoningMode,
   chains: ProviderChains,
 ): Promise<string> {
-  const geminiKey = readKey("GOOGLE_API_KEY", "GEMINI_API_KEY");
+  const geminiKeys = orderedGeminiKeys();
   const grokKey = readKey("GROK_API_KEY", "XAI_API_KEY");
   const groqKey = readKey("GROQ_API_KEY");
   const lovableKey = readKey("LOVABLE_API_KEY");
@@ -338,7 +344,7 @@ async function complete(
   // not restarted / set in the wrong place). If "set" but the call still fails,
   // the key itself is being rejected by the provider (check the reason below).
   console.error(
-    `[study] AI providers — gemini:${geminiKey ? "set" : "missing"} grok:${grokKey ? "set" : "missing"} groq:${groqKey ? "set" : "missing"} lovable:${lovableKey ? "set" : "missing"}`,
+    `[study] AI providers — gemini:${geminiKeys.length ? "set" : "missing"} grok:${grokKey ? "set" : "missing"} groq:${groqKey ? "set" : "missing"} lovable:${lovableKey ? "set" : "missing"}`,
   );
 
   const failures: string[] = [];
@@ -353,13 +359,27 @@ async function complete(
     return null;
   };
 
-  // 1) Gemini — primary provider.
-  if (geminiKey) {
+  // 1) Gemini — primary provider. Use the same primary/backup rotation as the
+  // streamed answer-and-mark route; a quota/key failure parks that key and
+  // immediately tries the next configured Gemini key.
+  for (const geminiKey of geminiKeys) {
     for (const model of chains.gemini) {
-      const out = await tryOnce(`Gemini ${model}`, () =>
-        callGemini(geminiKey, model, messages, mode),
-      );
-      if (out) return out;
+      try {
+        const out = await callGemini(geminiKey, model, messages, mode);
+        if (out.trim()) {
+          markGeminiKeyHealthy(geminiKey);
+          return out;
+        }
+        failures.push(`Gemini ${model}: empty response`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        failures.push(`Gemini ${model}: ${message}`);
+        const status = Number(message.match(/Gemini HTTP (\d{3})/)?.[1]);
+        if (Number.isFinite(status) && isKeyLimitStatus(status, message)) {
+          markGeminiKeyLimited(geminiKey);
+          break;
+        }
+      }
     }
   }
   // 2) Grok (xAI) — primary provider.
@@ -386,7 +406,7 @@ async function complete(
     }
   }
 
-  if (!geminiKey && !grokKey && !groqKey && !lovableKey) {
+  if (geminiKeys.length === 0 && !grokKey && !groqKey && !lovableKey) {
     throw new Error("AI is not configured yet.");
   }
   throw new Error(`All AI providers failed. ${failures.join(" | ")}`.slice(0, 600));
