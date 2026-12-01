@@ -86,6 +86,15 @@ export function isMarkingReportComplete(text: string, parts: MarkPart[]): Comple
   return { ok: true };
 }
 
+/** Retry marking when the provider ends cleanly but required report sections are missing. */
+export function needsMarkingContinuation(
+  mode: "ask" | "mark" | "insights" | "exam" | "challenge" | "classify",
+  text: string,
+  parts: MarkPart[] = [],
+): boolean {
+  return (mode === "mark" || mode === "challenge") && !isMarkingReportComplete(text, parts).ok;
+}
+
 /** Is a classification report usable? Anything but a complete JSON array is not. */
 export function isClassificationComplete(text: string): Completeness {
   const body = stripMarkers(text).trim();

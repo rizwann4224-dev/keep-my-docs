@@ -20,6 +20,7 @@ import {
   incompleteReasonFor,
   isClassificationComplete,
   isMarkingReportComplete,
+  needsMarkingContinuation,
   shouldPersistVerdict,
   stripMarkers,
   withMarker,
@@ -66,6 +67,16 @@ test("a structurally complete marking report is allowed to be saved", () => {
     }),
     { persist: true },
   );
+});
+
+test("cleanly ended but structurally incomplete marks trigger continuation", () => {
+  const missingRecommendations = completeReport.replace(
+    /# 🎯 Recommendations[\s\S]*?(?=# 📊 Marks)/,
+    "",
+  );
+  assert.equal(needsMarkingContinuation("mark", missingRecommendations, [...ALL_PARTS]), true);
+  assert.equal(needsMarkingContinuation("mark", completeReport, [...ALL_PARTS]), false);
+  assert.equal(needsMarkingContinuation("ask", "Short answer", [...ALL_PARTS]), false);
 });
 
 test("a truncated report is never persisted, and the client is told via a marker", () => {

@@ -45,6 +45,7 @@ import {
 import {
   INCOMPLETE_MARKER,
   isClassificationComplete,
+  needsMarkingContinuation,
   shouldPersistVerdict,
   stripMarkers,
   withMarker,
@@ -1400,7 +1401,12 @@ export const Route = createFileRoute("/api/study")({
               (isTruncatedFinish(finishReason) ||
                 streamError !== null ||
                 !full.trim() ||
-                (source === "google" && !sawDone && !finishReason));
+                (source === "google" && !sawDone && !finishReason) ||
+                needsMarkingContinuation(
+                  data.mode,
+                  full,
+                  (data.parts as MarkPart[] | undefined) ?? [],
+                ));
               round++
             ) {
               const keys = continuationGeminiKeys(
