@@ -2,15 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  configuredMarkingGeminiKeys,
   configuredGeminiKeys,
   continuationGeminiKeys,
+  continuationMarkingGeminiKeys,
   markGeminiKeyHealthy,
   markGeminiKeyLimited,
+  orderedMarkingGeminiKeys,
   orderedGeminiKeys,
   resetGeminiKeyState,
 } from "../src/lib/gemini-keys.ts";
 
-const ENV_KEYS = ["GEMINI_API_KEY", "GEMINI_API_KEY_BACKUP", "GOOGLE_API_KEY", "gemini"];
+const ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GEMINI_API_KEY_BACKUP",
+  "GOOGLE_API_KEY",
+  "gemini",
+  "GEMINI_API_KEY_MARKING",
+];
 
 function withGeminiEnv(run: () => void) {
   const previous = new Map(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -18,6 +27,7 @@ function withGeminiEnv(run: () => void) {
   process.env["GEMINI_API_KEY_BACKUP"] = "backup-test-key";
   process.env["GOOGLE_API_KEY"] = "legacy-google-test-key";
   process.env["gemini"] = "legacy-gemini-test-key";
+  process.env["GEMINI_API_KEY_MARKING"] = "marking-only-test-key";
   resetGeminiKeyState();
   try {
     run();
@@ -38,6 +48,43 @@ test("the configured Gemini primary and backup stay ahead of legacy aliases", ()
       "legacy-google-test-key",
       "legacy-gemini-test-key",
     ]);
+  });
+});
+
+test("the marking-only key is excluded from answers and leads marking fallbacks", () => {
+  withGeminiEnv(() => {
+    assert.deepEqual(configuredGeminiKeys(), [
+      "primary-test-key",
+      "backup-test-key",
+      "legacy-google-test-key",
+      "legacy-gemini-test-key",
+    ]);
+    assert.deepEqual(configuredMarkingGeminiKeys(), [
+      "marking-only-test-key",
+      "primary-test-key",
+      "backup-test-key",
+      "legacy-google-test-key",
+      "legacy-gemini-test-key",
+    ]);
+    assert.deepEqual(orderedMarkingGeminiKeys(), configuredMarkingGeminiKeys());
+  });
+});
+
+test("a limited marking-only key falls back to the shared Gemini key", () => {
+  withGeminiEnv(() => {
+    const now = 1_000;
+    markGeminiKeyLimited("marking-only-test-key", undefined, now);
+    assert.equal(orderedMarkingGeminiKeys(now + 1)[0], "primary-test-key");
+    assert.deepEqual(
+      continuationMarkingGeminiKeys("marking-only-test-key", true, now + 1),
+      [
+        "primary-test-key",
+        "backup-test-key",
+        "legacy-google-test-key",
+        "legacy-gemini-test-key",
+        "marking-only-test-key",
+      ],
+    );
   });
 });
 

@@ -35,11 +35,13 @@ import {
   preferredGeminiModel,
 } from "@/lib/load-env";
 import {
+  continuationMarkingGeminiKeys,
   continuationGeminiKeys,
   isKeyLimitStatus,
   keyLabel,
   markGeminiKeyHealthy,
   markGeminiKeyLimited,
+  orderedMarkingGeminiKeys,
   orderedGeminiKeys,
 } from "@/lib/gemini-keys";
 import {
@@ -749,7 +751,10 @@ export const Route = createFileRoute("/api/study")({
         // (thinking is what makes stream headers slow on large mark prompts).
         if (!upstream) {
           // Original key first; the backup key only while the original is limited.
-          const geminiKeys = orderedGeminiKeys();
+          const isMarkingRequest = data.mode === "mark" || data.mode === "challenge";
+          const geminiKeys = isMarkingRequest
+            ? orderedMarkingGeminiKeys()
+            : orderedGeminiKeys();
           if (geminiKeys.length === 0) {
             console.error(
               "[study] No GEMINI_API_KEY / GOOGLE_API_KEY in process.env — Gemini path skipped",
@@ -1409,10 +1414,16 @@ export const Route = createFileRoute("/api/study")({
                 ));
               round++
             ) {
-              const keys = continuationGeminiKeys(
-                servedGoogleKey || undefined,
-                full.trim().length > 0,
-              );
+              const isMarkingRequest = data.mode === "mark" || data.mode === "challenge";
+              const keys = isMarkingRequest
+                ? continuationMarkingGeminiKeys(
+                    servedGoogleKey || undefined,
+                    full.trim().length > 0,
+                  )
+                : continuationGeminiKeys(
+                    servedGoogleKey || undefined,
+                    full.trim().length > 0,
+                  );
               let roundCompleted = false;
               for (const continuationKey of keys) {
                 if (Date.now() >= continuationDeadline) break;

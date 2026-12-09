@@ -8,3 +8,5 @@
 > Commits you push to the connected branch sync back to Lovable and show up in
 > the editor, so keep the branch in a working state.
 <!-- LOVABLE:END -->
+
+- Keep `GEMINI_API_KEY_MARKING` separate from shared Gemini keys and consult it only for mark/challenge requests; marking must be isolated while answers retain their normal key order.

@@ -23,6 +23,7 @@ import {
   withPreferredModel,
 } from "@/lib/load-env";
 import {
+  orderedMarkingGeminiKeys,
   isKeyLimitStatus,
   markGeminiKeyHealthy,
   markGeminiKeyLimited,
@@ -333,8 +334,9 @@ async function complete(
   messages: Message[],
   mode: ReasoningMode,
   chains: ProviderChains,
+  useMarkingKey = false,
 ): Promise<string> {
-  const geminiKeys = orderedGeminiKeys();
+  const geminiKeys = useMarkingKey ? orderedMarkingGeminiKeys() : orderedGeminiKeys();
   const grokKey = readKey("GROK_API_KEY", "XAI_API_KEY");
   const groqKey = readKey("GROQ_API_KEY");
   const lovableKey = readKey("LOVABLE_API_KEY");
@@ -527,6 +529,7 @@ export const runStudyQuery = createServerFn({ method: "POST" })
       ],
       data.mode,
       TEXT_CHAINS,
+      data.mode === "mark",
     );
     if (!content) throw new Error("The AI returned an empty response.");
 

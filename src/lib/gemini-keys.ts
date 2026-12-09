@@ -32,16 +32,30 @@ export function configuredGeminiKeys(): string[] {
   return [...new Set(keys)];
 }
 
+/** Marking-only Gemini key first, followed by the shared keys as fallback. */
+export function configuredMarkingGeminiKeys(): string[] {
+  const markingKey = readServerKey("GEMINI_API_KEY_MARKING");
+  return [...new Set([...(markingKey ? [markingKey] : []), ...configuredGeminiKeys()])];
+}
+
+function orderAvailableKeys(keys: string[], now: number): string[] {
+  const ready = keys.filter((key) => (limitedUntil.get(key) ?? 0) <= now);
+  const parked = keys.filter((key) => (limitedUntil.get(key) ?? 0) > now);
+  return [...ready, ...parked];
+}
+
 /**
  * Keys in the order to try for this request: the original first unless it is
  * still cooling down from a limit hit; limited keys go last (never dropped, so
  * a request still has a chance if every key is parked).
  */
 export function orderedGeminiKeys(now = Date.now()): string[] {
-  const keys = configuredGeminiKeys();
-  const ready = keys.filter((k) => (limitedUntil.get(k) ?? 0) <= now);
-  const parked = keys.filter((k) => (limitedUntil.get(k) ?? 0) > now);
-  return [...ready, ...parked];
+  return orderAvailableKeys(configuredGeminiKeys(), now);
+}
+
+/** Marking-only key first, then the shared answer keys if it is unavailable. */
+export function orderedMarkingGeminiKeys(now = Date.now()): string[] {
+  return orderAvailableKeys(configuredMarkingGeminiKeys(), now);
 }
 
 /**
@@ -54,7 +68,23 @@ export function continuationGeminiKeys(
   preferCurrent = true,
   now = Date.now(),
 ): string[] {
-  const keys = orderedGeminiKeys(now);
+  return continuationKeys(orderedGeminiKeys(now), currentKey, preferCurrent);
+}
+
+/** Continuation ordering for marking, without exposing its private key to answers. */
+export function continuationMarkingGeminiKeys(
+  currentKey?: string,
+  preferCurrent = true,
+  now = Date.now(),
+): string[] {
+  return continuationKeys(orderedMarkingGeminiKeys(now), currentKey, preferCurrent);
+}
+
+function continuationKeys(
+  keys: string[],
+  currentKey: string | undefined,
+  preferCurrent: boolean,
+): string[] {
   if (!currentKey || !keys.includes(currentKey)) return keys;
   if (preferCurrent && keys[0] === currentKey) return keys;
   if (!preferCurrent) {
@@ -82,6 +112,7 @@ export function markGeminiKeyHealthy(key: string) {
 }
 
 export function keyLabel(key: string, keys = configuredGeminiKeys()): string {
+  if (key === readServerKey("GEMINI_API_KEY_MARKING")) return "marking";
   return keys.indexOf(key) === 0 ? "primary" : "backup";
 }
 
