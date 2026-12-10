@@ -1,10 +1,14 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { createClient } from "@supabase/supabase-js";
-import { z } from "zod";
 import { geminiThinkingConfig, reasoningEffortParam, thinkingHeadroom } from "@/lib/reasoning";
 import { fetchWithTimeout } from "@/lib/ai-fetch";
 import { anonymousAiAllowed, ensureServerEnv, readServerKey } from "@/lib/load-env";
 import { quotaNotice, quotaNoticeBody } from "@/lib/provider-policy";
+import {
+  createIcapConversation,
+  IcapRequestBodySchema,
+  readIcapRequestJson,
+} from "@/lib/icap-request";
 
 const GATEWAY = "https://ai.gateway.lovable.dev/v1/chat/completions";
 
@@ -28,12 +32,6 @@ const GOOGLE_MODEL_CHAIN = [
  * llama-3.1 / llama-3.3 chat SKUs were shut down 2026-08-16; use production replacements.
  */
 const GROQ_MODEL_CHAIN = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
-const Body = z.object({
-  system: z.string().min(1),
-  user: z.string().min(1),
-  tokens: z.number().int().positive().max(32000).optional(),
-});
-
 export const Route = createFileRoute("/api/public/icap")({
   server: {
     handlers: {
@@ -65,9 +63,12 @@ export const Route = createFileRoute("/api/public/icap")({
           if (!userData.user?.id) return new Response("Unauthorized", { status: 401 });
         }
 
-        const parsed = Body.safeParse(await request.json().catch(() => null));
+        const parsed = IcapRequestBodySchema.safeParse(await readIcapRequestJson(request));
         if (!parsed.success) return new Response("Bad request", { status: 400 });
-        const { system, user, tokens } = parsed.data;
+        const { taskBrief, user, tokens } = parsed.data;
+        const conversation = createIcapConversation(taskBrief, user);
+        const system = conversation.system;
+        const prompt = conversation.user;
         const apiKey = readServerKey("LOVABLE_API_KEY");
         const googleKey = readServerKey("GOOGLE_API_KEY", "GEMINI_API_KEY");
         let lastStatus = 0;
@@ -94,7 +95,7 @@ export const Route = createFileRoute("/api/public/icap")({
                 },
                 body: JSON.stringify({
                   system_instruction: { parts: [{ text: system }] },
-                  contents: [{ role: "user", parts: [{ text: user }] }],
+                  contents: [{ role: "user", parts: [{ text: prompt }] }],
                   generationConfig: {
                     maxOutputTokens: maxOut,
                     ...(geminiThinkingConfig(model, "ask") ?? {}),
@@ -138,7 +139,7 @@ export const Route = createFileRoute("/api/public/icap")({
                   },
                   body: JSON.stringify({
                     system_instruction: { parts: [{ text: system }] },
-                    contents: [{ role: "user", parts: [{ text: user }] }],
+                    contents: [{ role: "user", parts: [{ text: prompt }] }],
                     generationConfig: {
                       maxOutputTokens: maxOut,
                       ...(geminiThinkingConfig(model, "ask") ?? {}),
@@ -198,7 +199,7 @@ export const Route = createFileRoute("/api/public/icap")({
                       max_tokens: Math.round((tokens ?? 1000) * 1.8),
                       messages: [
                         { role: "system", content: system },
-                        { role: "user", content: user },
+                        { role: "user", content: prompt },
                       ],
                     }),
                   },
@@ -248,7 +249,7 @@ export const Route = createFileRoute("/api/public/icap")({
                     ...(withReasoning ? reasoningEffortParam("ask") : {}),
                     messages: [
                       { role: "system", content: system },
-                      { role: "user", content: user },
+                      { role: "user", content: prompt },
                     ],
                   }),
                 },

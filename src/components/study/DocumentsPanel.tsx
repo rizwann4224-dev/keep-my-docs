@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import * as uploadJobs from "@/lib/upload-jobs";
 import { extractDocument, PAGE_MARKER } from "@/lib/extract-text";
+import { downloadPrivateDocument, removeFileBeforeRecord } from "@/lib/document-security";
 import { Progress } from "@/components/ui/progress";
 import { transcribePages } from "@/lib/study.functions";
 import { Button } from "@/components/ui/button";
@@ -40,12 +41,21 @@ export function DocumentsPanel({ subjectId, userId }: { subjectId: string; userI
   const queryClient = useQueryClient();
   const ocrCall = useServerFn(transcribePages);
   const inputRef = useRef<HTMLInputElement>(null);
+  const localDocumentUrls = useRef(new Set<string>());
   const [dragging, setDragging] = useState(false);
   const [search, setSearch] = useState("");
   const [reindexing, setReindexing] = useState<Record<string, string>>({});
   const [reviewing, setReviewing] = useState<DocumentRow | null>(null);
   const [reviewText, setReviewText] = useState("");
   const [reviewSaving, setReviewSaving] = useState(false);
+
+  useEffect(
+    () => () => {
+      for (const url of localDocumentUrls.current) URL.revokeObjectURL(url);
+      localDocumentUrls.current.clear();
+    },
+    [],
+  );
 
   const runOcr = useMemo(
     () =>
@@ -87,9 +97,10 @@ export function DocumentsPanel({ subjectId, userId }: { subjectId: string; userI
 
   const remove = useMutation({
     mutationFn: async (doc: DocumentRow) => {
-      await supabase.storage.from("documents").remove([doc.storage_path]);
-      const { error } = await supabase.from("documents").delete().eq("id", doc.id);
-      if (error) throw error;
+      await removeFileBeforeRecord(
+        () => supabase.storage.from("documents").remove([doc.storage_path]),
+        () => supabase.from("documents").delete().eq("id", doc.id),
+      );
     },
     onSuccess: () => {
       toast.success("Source removed");
@@ -111,14 +122,9 @@ export function DocumentsPanel({ subjectId, userId }: { subjectId: string; userI
   async function reindex(doc: DocumentRow) {
     setReindexing((m) => ({ ...m, [doc.id]: "Fetching file…" }));
     try {
-      const { data, error } = await supabase.storage
-        .from("documents")
-        .createSignedUrl(doc.storage_path, 3600);
-      if (error || !data) throw new Error("Could not read this file");
-
-      const res = await fetch(data.signedUrl);
-      if (!res.ok) throw new Error("Could not download this file");
-      const blob = await res.blob();
+      const blob = await downloadPrivateDocument(() =>
+        supabase.storage.from("documents").download(doc.storage_path),
+      );
       const file = new File([blob], doc.name, {
         type: doc.mime_type || blob.type || "application/octet-stream",
       });
@@ -162,14 +168,42 @@ export function DocumentsPanel({ subjectId, userId }: { subjectId: string; userI
   }
 
   async function openDocument(doc: DocumentRow, download: boolean) {
-    const { data, error } = await supabase.storage
-      .from("documents")
-      .createSignedUrl(doc.storage_path, 3600, download ? { download: doc.name } : undefined);
-    if (error || !data) {
-      toast.error("Could not open this document");
+    const previewWindow = download ? null : window.open("about:blank", "_blank");
+    if (!download && !previewWindow) {
+      toast.error("Allow pop-ups to preview this source");
       return;
     }
-    window.open(data.signedUrl, "_blank", "noopener,noreferrer");
+    if (previewWindow) previewWindow.opener = null;
+
+    try {
+      const blob = await downloadPrivateDocument(() =>
+        supabase.storage.from("documents").download(doc.storage_path),
+      );
+      const objectUrl = URL.createObjectURL(blob);
+      localDocumentUrls.current.add(objectUrl);
+      window.setTimeout(
+        () => {
+          URL.revokeObjectURL(objectUrl);
+          localDocumentUrls.current.delete(objectUrl);
+        },
+        5 * 60 * 1000,
+      );
+
+      if (download) {
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = doc.name;
+        link.rel = "noopener";
+        document.body.append(link);
+        link.click();
+        link.remove();
+      } else if (previewWindow) {
+        previewWindow.location.replace(objectUrl);
+      }
+    } catch {
+      previewWindow?.close();
+      toast.error("Could not open this document");
+    }
   }
 
   function openReview(doc: DocumentRow) {

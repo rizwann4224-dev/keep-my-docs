@@ -1699,7 +1699,7 @@ async function callLovable(system, user, tokens){
   try{
     res = await fetchTimed("/api/public/icap",{
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({system: system, user: user, tokens: tokens || 1000})
+      body: JSON.stringify({taskBrief: system, user: user, tokens: tokens || 1000})
     }, 120000);
   }catch(e){
     return {ok:false, status:503, body:"No reply in time from the app AI."};

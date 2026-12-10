@@ -10,3 +10,5 @@
 <!-- LOVABLE:END -->
 
 - Keep `GEMINI_API_KEY_MARKING` separate from shared Gemini keys and consult it only for mark/challenge requests; marking must be isolated while answers retain their normal key order.
+- Read private documents through the authenticated storage client, never long-lived signed URLs, so access remains tied to the session.
+- Keep caller-provided ICAP task text in user content and the provider system policy server-owned, preventing callers from replacing privileged instructions.
