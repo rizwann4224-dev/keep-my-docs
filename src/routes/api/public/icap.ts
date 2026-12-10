@@ -15,8 +15,8 @@ const GATEWAY = "https://ai.gateway.lovable.dev/v1/chat/completions";
 /** Hard bound on how long a single provider call may wait for response headers. */
 const REQUEST_TIMEOUT_MS = 45_000;
 
-/** Same behaviour as the notebook: try the shared allowance first, then cheaper models. */
-const MODEL_CHAIN = ["google/gemini-3.6-flash", "google/gemini-3.5-flash-lite"];
+/** Current shared-allowance model; personal provider keys remain later fallbacks. */
+const MODEL_CHAIN = ["google/gemini-3.8-flash"];
 
 /** Project's own Gemini key (direct Google API) — FIRST priority on every request. */
 const GOOGLE_MODEL_CHAIN = [

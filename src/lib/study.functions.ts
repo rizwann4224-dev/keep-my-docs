@@ -463,7 +463,7 @@ const TEXT_CHAINS: ProviderChains = {
   grok: ["grok-4.3", "grok-4.1-fast", "grok-3"],
   // Groq shut down llama-3.1 / llama-3.3 chat SKUs on 2026-08-16.
   groq: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
-  lovable: ["google/gemini-3.1-pro-preview", "google/gemini-3.6-flash"],
+  lovable: ["google/gemini-3.1-pro-preview", "google/gemini-3.8-flash"],
 };
 
 /** Models tried for vision (OCR of scanned pages). */
@@ -474,7 +474,7 @@ const VISION_CHAINS: ProviderChains = {
   ),
   grok: ["grok-4.3", "grok-2-vision-1212"],
   groq: [],
-  lovable: ["google/gemini-3.6-flash", "google/gemini-3.5-flash-lite"],
+  lovable: ["google/gemini-3.8-flash"],
 };
 export const runStudyQuery = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])

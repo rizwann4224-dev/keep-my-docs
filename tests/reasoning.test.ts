@@ -22,7 +22,7 @@ import {
 } from "../src/lib/reasoning.ts";
 
 const GATEWAY_CHAIN = [
-  "google/gemini-3.6-flash",
+  "google/gemini-3.8-flash",
   "google/gemini-2.5-flash",
   "google/gemini-2.5-flash-lite",
 ];
@@ -74,7 +74,7 @@ test("STUDY_REASONING_EFFORT overrides every mode, including off", () => {
 });
 
 test("model family detection covers both chains", () => {
-  assert.equal(isGemini3Family("google/gemini-3.6-flash"), true);
+  assert.equal(isGemini3Family("google/gemini-3.8-flash"), true);
   assert.equal(isGemini3Family("gemini-3.5-flash-lite"), true);
   assert.equal(isGemini3Family("google/gemini-2.5-flash"), false);
   assert.equal(isGemini3Family("google/gemini-2.5-flash-lite"), false);
@@ -149,7 +149,7 @@ test('explicit "off" removes thinking but keeps sampling (the 400-retry path)', 
 
 test("gateway params: effort tier for every model, sampling only for non-Gemini-3", () => {
   withoutEnvOverride(() => {
-    assert.deepEqual(openAiRequestParams("google/gemini-3.6-flash", "mark"), {
+    assert.deepEqual(openAiRequestParams("google/gemini-3.8-flash", "mark"), {
       reasoning_effort: "high",
     });
     assert.deepEqual(openAiRequestParams("google/gemini-2.5-flash-lite", "ask"), {
@@ -162,7 +162,7 @@ test("gateway params: effort tier for every model, sampling only for non-Gemini-
 
 test("sampling-only params (the 400-retry path) never send sampling to Gemini 3", () => {
   withoutEnvOverride(() => {
-    assert.deepEqual(openAiSamplingParams("google/gemini-3.6-flash"), {});
+    assert.deepEqual(openAiSamplingParams("google/gemini-3.8-flash"), {});
     assert.deepEqual(openAiSamplingParams("google/gemini-3.1-pro-preview"), {});
     assert.deepEqual(openAiSamplingParams("google/gemini-2.5-flash"), {
       temperature: 0,
