@@ -115,6 +115,26 @@ test("an empty answer is not saved and is not reported as an interruption", () =
   assert.equal(result.marker, INCOMPLETE_MARKER, "an empty stream must be visible as a failed run");
 });
 
+test("an empty run reports the provider's own reason when it has one", () => {
+  const verdict = shouldPersistVerdict({
+    mode: "ask",
+    text: "",
+    streamCompleted: false,
+    emptyReason: "AI credits exhausted",
+  });
+  assert.equal(verdict.persist, false);
+  assert.equal(
+    verdict.reason,
+    "AI credits exhausted",
+    "the provider's words replace the generic line",
+  );
+  assert.equal(verdict.marker, INCOMPLETE_MARKER);
+  assert.match(
+    incompleteReasonFor(`x\n\n${INCOMPLETE_MARKER} (AI credits exhausted)`) ?? "",
+    /AI credits exhausted/,
+  );
+});
+
 test("output that stops inside a table row or right after a heading is incomplete", () => {
   const inTable = `${completeReport}\n| Cut off line | 3`;
   assert.equal(isMarkingReportComplete(inTable, [...ALL_PARTS]).ok, false);
@@ -331,6 +351,8 @@ test("every AI setting the code reads is documented in .env.example", () => {
     "GROQ_API_KEY",
     "GROK_API_KEY",
     "LOVABLE_API_KEY",
+    // The server route reads these from process.env directly — the loader
+    // must pick them up from .env too or a local run answers "Not configured".
     "SUPABASE_URL",
     "SUPABASE_PUBLISHABLE_KEY",
     "STUDY_REASONING_EFFORT",

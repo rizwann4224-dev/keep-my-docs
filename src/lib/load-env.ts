@@ -2,10 +2,11 @@
  * Ensure server-side secrets from `.env` / `.env.local` land in `process.env`.
  *
  * Vite injects `VITE_*` into the client bundle, but server route handlers read
- * bare names (`GEMINI_API_KEY`, `GROQ_API_KEY`, …). Depending on the runtime
- * (Vite SSR, Nitro, Cloudflare, Lovable sandbox) those files are not always
- * applied before the first request. Empty placeholders in the committed `.env`
- * (`GEMINI_API_KEY=`) can also clobber a real value that was set later.
+ * bare names (`GEMINI_API_KEY`, `GROQ_API_KEY`, `SUPABASE_URL`, …). Depending
+ * on the runtime (Vite SSR, Nitro, Cloudflare, Lovable sandbox) those files are
+ * not always applied before the first request. Empty placeholders in the
+ * committed `.env` (`GEMINI_API_KEY=`) can also clobber a real value that was
+ * set later.
  *
  * Call `ensureServerEnv()` at the top of every AI route. It is idempotent and
  * only fills keys that are currently missing or blank — never overwrites a
@@ -16,7 +17,11 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-const AI_KEYS = [
+const SERVER_ENV_KEYS = [
+  // The server reads these directly; without them /api/study answers
+  // "Not configured" even though `.env.example` tells you to fill them in.
+  "SUPABASE_URL",
+  "SUPABASE_PUBLISHABLE_KEY",
   "gemini",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -83,7 +88,7 @@ export function ensureServerEnv(): void {
     Object.assign(merged, readEnvFile(resolve(root, ".env.local")));
   }
 
-  for (const key of AI_KEYS) {
+  for (const key of SERVER_ENV_KEYS) {
     const current = process.env[key];
     if (typeof current === "string" && current.trim()) continue; // already set
     const next = merged[key];

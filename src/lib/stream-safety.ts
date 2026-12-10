@@ -126,11 +126,17 @@ export function shouldPersistVerdict(input: {
   streamCompleted: boolean;
   requestedParts?: MarkPart[] | undefined;
   quotaFailure?: boolean | undefined;
+  /**
+   * The provider's own words for why nothing arrived (an in-stream failure
+   * frame, an error document). They replace the generic "no text was produced"
+   * so the user sees the real cause instead of a blank refusal.
+   */
+  emptyReason?: string | undefined;
 }): PersistDecision {
   if (!input.text.trim()) {
     return {
       persist: false,
-      reason: "no text was produced",
+      reason: input.emptyReason ?? "no text was produced",
       marker: input.quotaFailure ? QUOTA_MARKER : INCOMPLETE_MARKER,
     };
   }
