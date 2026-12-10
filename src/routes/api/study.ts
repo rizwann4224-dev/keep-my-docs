@@ -1644,8 +1644,13 @@ export const Route = createFileRoute("/api/study")({
               });
               if (error) console.error("qa_entries insert failed", error.message);
             } else if (data.mode !== "insights" && data.mode !== "classify") {
+              // Name the provider state that produced the unusable run, so a
+              // "no text was produced" failure can be traced to the stream that
+              // carried nothing (empty SSE, thought-only reply, dropped body…).
               console.error(
-                `[study] run NOT saved — ${decision.reason ?? "incomplete"}${
+                `[study] run NOT saved — ${decision.reason ?? "incomplete"} (source=${source}, model=${
+                  servedModel || "none"
+                }, finish=${finishReason ?? "none"}, streamError=${streamError ?? "none"})${
                   sawDone ? "" : " (no [DONE] from the provider)"
                 }`,
               );
