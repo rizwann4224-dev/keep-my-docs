@@ -45,12 +45,10 @@ import {
   orderedGeminiKeys,
 } from "@/lib/gemini-keys";
 import {
-  INCOMPLETE_MARKER,
   isClassificationComplete,
   needsMarkingContinuation,
   shouldPersistVerdict,
   stripMarkers,
-  withMarker,
 } from "@/lib/stream-safety";
 import { quotaNotice, quotaNoticeBody, quotaResponseStatus } from "@/lib/provider-policy";
 import {
@@ -346,35 +344,180 @@ async function findMarkingReplay(
 /** How an upstream response frames its body. */
 export type StreamSource = "gateway" | "google" | "google-plain" | "groq" | "grok";
 
+/**
+ * The provider family behind a stream. A family whose stream ends with no
+ * usable text is excluded when the run is re-acquired, so every OTHER family
+ * gets a chance before the run is declared failed.
+ */
+export type ProviderFamily = "gemini" | "grok" | "groq" | "gateway";
+
+export function familyOf(source: StreamSource): ProviderFamily {
+  if (source === "google" || source === "google-plain") return "gemini";
+  if (source === "grok") return "grok";
+  if (source === "groq") return "groq";
+  return "gateway";
+}
+
+/** The JSON shape of one provider payload, in every dialect we accept. */
+type PayloadJson = {
+  choices?: {
+    delta?: { content?: unknown; text?: string };
+    message?: { content?: unknown };
+    finish_reason?: string | null;
+  }[];
+  candidates?: {
+    content?: { parts?: { text?: string; thought?: boolean }[] };
+    finishReason?: string;
+  }[];
+  type?: string;
+  object?: string;
+  message?: string;
+  error?: unknown;
+  output_text?: string;
+  delta?: string;
+  response?: { error?: { message?: string } };
+};
+
+/** Answer text out of an OpenAI-style `content` field (string or parts array). */
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === "string" ? part : ((part as { text?: string }).text ?? "")))
+      .join("");
+  }
+  return "";
+}
+
+/**
+ * The answer text one provider payload carries.
+ *
+ * Every known shape is tried rather than one shape assumed per source: a
+ * gateway fronting Google models, a buffered non-streaming completion and an
+ * OpenAI-shaped chunk can all arrive on the same endpoint, and guessing wrong
+ * is exactly how a 200 response with a perfectly good answer in it used to
+ * become "no text was produced".
+ */
+export function textFromJson(json: PayloadJson): string {
+  const parts = json.candidates?.[0]?.content?.parts;
+  if (parts) {
+    // Reasoning summaries arrive as parts flagged `thought: true` — scaffolding,
+    // not the answer.
+    const google = parts
+      .filter((part) => !part.thought)
+      .map((part) => part.text ?? "")
+      .join("");
+    if (google) return google;
+  }
+  const choice = json.choices?.[0];
+  const openai = contentText(choice?.delta?.content ?? choice?.message?.content);
+  if (openai) return openai;
+  if (choice?.delta?.text) return choice.delta.text;
+  if (json.output_text) return json.output_text;
+  // OpenAI Responses-API events, which some gateways front even on chat routes.
+  if (json.type === "response.output_text.delta" && json.delta) return json.delta;
+  return "";
+}
+
 /** One SSE payload → the answer text it carries (reasoning parts are skipped). */
-export function deltaFromPayload(source: StreamSource, payload: string): string {
+export function deltaFromPayload(_source: StreamSource, payload: string): string {
   if (!payload || payload === "[DONE]") return "";
   try {
-    const json = JSON.parse(payload) as {
-      choices?: { delta?: { content?: string } }[];
-      candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
-    };
-    if (source === "google") {
-      // Reasoning summaries arrive as parts flagged `thought: true` — scaffolding,
-      // not the answer.
-      return (json.candidates?.[0]?.content?.parts ?? [])
-        .filter((part) => !part.thought)
-        .map((part) => part.text ?? "")
-        .join("");
-    }
-    return json.choices?.[0]?.delta?.content ?? "";
+    return textFromJson(JSON.parse(payload) as PayloadJson);
   } catch {
     return "";
   }
 }
 
+/**
+ * The provider's own failure message inside one payload, when it carries one.
+ * Gateways signal failures (credit exhaustion, policy blocks) as in-stream
+ * error frames with HTTP 200 — reading them is what turns a silent empty run
+ * into a report the user can act on.
+ */
+export function errorFromJson(json: PayloadJson): string | null {
+  const err = json.error;
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (err && typeof err === "object") {
+    const message = (err as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message.trim();
+  }
+  if (
+    (json.type === "error" || json.object === "error") &&
+    typeof json.message === "string" &&
+    json.message.trim()
+  ) {
+    return json.message.trim();
+  }
+  const responseError = json.response?.error?.message;
+  if (json.type === "response.failed" && responseError && responseError.trim()) {
+    return responseError.trim();
+  }
+  return null;
+}
+
+/** The failure message inside one SSE payload, or null when it carries none. */
+export function errorFromPayload(payload: string): string | null {
+  if (!payload || payload === "[DONE]") return null;
+  try {
+    return errorFromJson(JSON.parse(payload) as PayloadJson);
+  } catch {
+    return null;
+  }
+}
+
+export type BodyExtraction = { text: string; failure: string | null };
+
+/**
+ * Text — or the failure — inside a 200 body that was NOT the SSE stream we
+ * asked for. A gateway that buffers instead of streaming answers with one JSON
+ * document; some answer line-delimited JSON; failures arrive as an error
+ * document. A `data:`/`event:` body means frames were already parsed
+ * line-by-line (and carried no content), so there is nothing more to extract.
+ */
+export function extractBodyText(raw: string, contentType = ""): BodyExtraction {
+  const trimmed = raw.trim();
+  if (!trimmed) return { text: "", failure: null };
+  const isJsonish = /json/i.test(contentType) || trimmed.startsWith("{") || trimmed.startsWith("[");
+  if (isJsonish) {
+    try {
+      const json = JSON.parse(trimmed) as PayloadJson;
+      const failure = errorFromJson(json);
+      if (failure) return { text: "", failure };
+      const text = textFromJson(json);
+      if (text) return { text, failure: null };
+    } catch {
+      /* not a single document — try line-delimited below */
+    }
+    let text = "";
+    let failure: string | null = null;
+    for (const line of trimmed.split("\n")) {
+      const candidate = line.trim();
+      if (!candidate) continue;
+      try {
+        const json = JSON.parse(candidate) as PayloadJson;
+        failure = failure ?? errorFromJson(json);
+        text += textFromJson(json);
+      } catch {
+        /* not JSON — ignore */
+      }
+    }
+    if (text) return { text, failure: null };
+    if (failure) return { text: "", failure };
+    return { text: "", failure: "the provider returned a JSON body with no answer in it" };
+  }
+  if (/^data:/m.test(trimmed) || /^event:/m.test(trimmed)) return { text: "", failure: null };
+  if (/html/i.test(contentType)) {
+    return { text: "", failure: "the provider returned an HTML page instead of an answer" };
+  }
+  if (/text\//i.test(contentType)) return { text: trimmed, failure: null };
+  return { text: "", failure: "the provider returned a body this app could not parse" };
+}
+
 /** Provider stop reason in an SSE payload, if present ("MAX_TOKENS", "length", "STOP"...). */
 export function finishFromPayload(payload: string): string | null {
   try {
-    const json = JSON.parse(payload) as {
-      choices?: { finish_reason?: string | null }[];
-      candidates?: { finishReason?: string }[];
-    };
+    const json = JSON.parse(payload) as PayloadJson;
     return json.candidates?.[0]?.finishReason ?? json.choices?.[0]?.finish_reason ?? null;
   } catch {
     return null;
@@ -717,6 +860,9 @@ export const Route = createFileRoute("/api/study")({
             : [];
 
         let upstream: Response | null = null;
+        // Which provider family is currently serving — named so a stream that
+        // ends with no text can re-run acquisition for every OTHER family.
+        let servedFamily: ProviderFamily | null = null;
         // "google-plain" = non-streaming generateContent wrapped as raw text bytes
         // (no SSE framing). Everything else is OpenAI-style SSE except "google".
         let source: StreamSource = "gateway";
@@ -749,7 +895,8 @@ export const Route = createFileRoute("/api/study")({
         // request. Never abandon the whole chain on a single model timeout —
         // keep walking every model, and on timeout retry once with thinking off
         // (thinking is what makes stream headers slow on large mark prompts).
-        if (!upstream) {
+        const tryGemini = async () => {
+          if (upstream) return;
           // Original key first; the backup key only while the original is limited.
           const isMarkingRequest = data.mode === "mark" || data.mode === "challenge";
           const geminiKeys = isMarkingRequest ? orderedMarkingGeminiKeys() : orderedGeminiKeys();
@@ -948,10 +1095,11 @@ export const Route = createFileRoute("/api/study")({
               // Everything else (404/400/5xx): try the next model.
             }
           }
-        }
+        };
 
         // 4) Project's Grok (xAI) key — final personal-key fallback.
-        if (!upstream) {
+        const tryGrok = async () => {
+          if (upstream) return;
           const grokKey = readKey("GROK_API_KEY", "XAI_API_KEY");
           if (grokKey) {
             for (const model of GROK_MODEL_CHAIN) {
@@ -1007,12 +1155,13 @@ export const Route = createFileRoute("/api/study")({
               if (res.status !== 404) await new Promise((r) => setTimeout(r, 800));
             }
           }
-        }
+        };
 
         // 3) Project's Groq key — after Gemini and the gateway.
         // Groq speaks the same OpenAI-style SSE shape as the gateway, so the
         // stream parser below handles it unchanged.
-        if (!upstream) {
+        const tryGroq = async () => {
+          if (upstream) return;
           const groqKey = readKey("GROQ_API_KEY");
           // Never cut the user's own input: if it cannot fit Groq's small
           // limit whole, skip Groq rather than answer an incomplete input.
@@ -1117,9 +1266,10 @@ export const Route = createFileRoute("/api/study")({
                 await new Promise((r) => setTimeout(r, 800));
             }
           }
-        }
+        };
 
-        if (!upstream) {
+        const tryGateway = async () => {
+          if (upstream) return;
           // 2) Shared Lovable gateway — only when a LOVABLE_API_KEY is present and
           // the Gemini key failed (or was missing). Credit exhaustion (402) /
           // policy block (403) is workspace-wide, not per-model: once seen, every
@@ -1205,7 +1355,20 @@ export const Route = createFileRoute("/api/study")({
             if (res.status === 404) continue;
             break;
           }
-        }
+        };
+
+        // The four families above, runnable again: when a provider answers 200
+        // but its stream ends with no usable text, the run is re-acquired for
+        // every OTHER family instead of failing outright (see the recovery
+        // inside the response stream below).
+        const runAcquisition = async (exclude: ProviderFamily | null = null) => {
+          if (exclude !== "gemini") await tryGemini();
+          if (exclude !== "grok") await tryGrok();
+          if (exclude !== "groq") await tryGroq();
+          if (exclude !== "gateway") await tryGateway();
+        };
+        await runAcquisition();
+        if (upstream) servedFamily = familyOf(source);
 
         if (!upstream) {
           // Every path tried and failed. The HTTP code follows the gateway's
@@ -1308,81 +1471,116 @@ export const Route = createFileRoute("/api/study")({
         }
 
         const encoder = new TextEncoder();
+        // Used by the Gemini continuation below; every stream this response
+        // reads gets its own decoder inside pump().
         const decoder = new TextDecoder();
         let full = "";
-        let buffer = "";
 
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
-            const upstreamBody = upstream.body;
-            if (!upstreamBody) {
-              controller.enqueue(
-                encoder.encode(`${INCOMPLETE_MARKER} (the model returned no response stream)`),
-              );
-              controller.close();
-              return;
-            }
-            const reader = upstreamBody.getReader();
             let streamError: string | null = null;
             let sawDone = false;
             let finishReason: string | null = null;
-            try {
-              // Non-streaming Gemini fallback already produced plain UTF-8 text —
-              // forward it as-is, no SSE parse.
-              if (source === "google-plain") {
-                for (;;) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  if (value) {
-                    full += decoder.decode(value, { stream: true });
-                    controller.enqueue(value);
-                  }
-                }
-                full += decoder.decode();
-              } else {
-                for (;;) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  buffer += decoder.decode(value, { stream: true });
-                  const lines = buffer.split("\n");
-                  buffer = lines.pop() ?? "";
-                  for (const line of lines) {
-                    const trimmed = line.trim();
-                    if (!trimmed.startsWith("data:")) continue;
-                    const payload = trimmed.slice(5).trim();
-                    if (payload === "[DONE]") {
-                      sawDone = true;
-                      continue;
-                    }
-                    const delta = deltaFromPayload(source, payload);
-                    if (delta) {
-                      full += delta;
-                      controller.enqueue(encoder.encode(delta));
-                    }
-                    finishReason = finishFromPayload(payload) ?? finishReason;
-                  }
-                }
-                buffer += decoder.decode();
-                const trailing = buffer.trim();
-                if (trailing.startsWith("data:")) {
-                  const payload = trailing.slice(5).trim();
-                  if (payload === "[DONE]") sawDone = true;
-                  else {
-                    const delta = deltaFromPayload(source, payload);
-                    if (delta) {
-                      full += delta;
-                      controller.enqueue(encoder.encode(delta));
-                    }
-                    finishReason = finishFromPayload(payload) ?? finishReason;
-                  }
-                }
-              } // end SSE branch
-            } catch (error) {
-              streamError =
-                error instanceof Error ? error.message : "the stream ended unexpectedly";
-              if (source === "google" && servedGoogleKey) {
-                markGeminiKeyLimited(servedGoogleKey);
+            // The provider's own words for why nothing arrived — they beat any
+            // generic "empty answer" in the log and in the failure marker.
+            let providerError: string | null = null;
+            // Raw bytes received while no answer text exists yet, so a body that
+            // is not the SSE stream we asked for can still be interpreted.
+            let rawBody = "";
+
+            /**
+             * Read one upstream response to its end, emitting parsed text as it
+             * arrives. Each stream gets a fresh decoder: a partial multi-byte
+             * character from one provider must never bleed into the next one.
+             */
+            const pump = async (res: Response, src: StreamSource): Promise<void> => {
+              const body = res.body;
+              if (!body) {
+                streamError = "the model returned no response stream";
+                providerError = providerError ?? streamError;
+                return;
               }
+              const reader = body.getReader();
+              const dec = new TextDecoder();
+              let buf = "";
+              const emit = (text: string) => {
+                full += text;
+                controller.enqueue(encoder.encode(text));
+              };
+              const takePayload = (payload: string) => {
+                if (payload === "[DONE]") {
+                  sawDone = true;
+                  return;
+                }
+                const failure = errorFromPayload(payload);
+                if (failure) {
+                  providerError = failure;
+                  console.error(`[study] provider failure frame: ${failure.slice(0, 200)}`);
+                }
+                const delta = deltaFromPayload(src, payload);
+                if (delta) emit(delta);
+                finishReason = finishFromPayload(payload) ?? finishReason;
+              };
+              try {
+                if (src === "google-plain") {
+                  // Non-streaming Gemini fallback already produced plain UTF-8 text —
+                  // forward it as-is, no SSE parse.
+                  for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value) {
+                      const piece = dec.decode(value, { stream: true });
+                      if (!full.trim()) rawBody += piece;
+                      emit(piece);
+                    }
+                  }
+                  const tail = dec.decode();
+                  if (tail) {
+                    if (!full.trim()) rawBody += tail;
+                    emit(tail);
+                  }
+                } else {
+                  for (;;) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const piece = dec.decode(value, { stream: true });
+                    if (!full.trim()) rawBody += piece;
+                    buf += piece;
+                    const lines = buf.split("\n");
+                    buf = lines.pop() ?? "";
+                    for (const line of lines) {
+                      const trimmed = line.trim();
+                      if (!trimmed.startsWith("data:")) continue;
+                      takePayload(trimmed.slice(5).trim());
+                    }
+                  }
+                  const tail = dec.decode();
+                  if (tail && !full.trim()) rawBody += tail;
+                  buf += tail;
+                  const trailing = buf.trim();
+                  if (trailing.startsWith("data:")) takePayload(trailing.slice(5).trim());
+                }
+              } catch (error) {
+                streamError =
+                  error instanceof Error ? error.message : "the stream ended unexpectedly";
+                if (src === "google" && servedGoogleKey) markGeminiKeyLimited(servedGoogleKey);
+                return;
+              }
+              // A 200 body that is not the SSE stream we asked for (a buffered
+              // completion, line-delimited JSON, an error document) still holds
+              // the answer — or the reason there is none.
+              if (!full.trim()) {
+                const extracted = extractBodyText(rawBody, res.headers.get("content-type") ?? "");
+                if (extracted.text) emit(extracted.text);
+                else if (extracted.failure) providerError = providerError ?? extracted.failure;
+              }
+            };
+
+            if (upstream) {
+              await pump(upstream, source);
+            } else {
+              providerError = providerError ?? "the model returned no response stream";
+              streamError = providerError;
             }
             // Auto-continue token-limited or interrupted output. Empty replies are
             // retried on another configured key before the originally used key.
@@ -1520,6 +1718,11 @@ export const Route = createFileRoute("/api/study")({
                           sawDone = true;
                           continue;
                         }
+                        const failure = errorFromPayload(payload);
+                        if (failure) {
+                          providerError = failure;
+                          responseError = failure;
+                        }
                         const delta = deltaFromPayload("google", payload);
                         if (delta) {
                           full += delta;
@@ -1535,6 +1738,11 @@ export const Route = createFileRoute("/api/study")({
                       const payload = trailing.slice(5).trim();
                       if (payload === "[DONE]") sawDone = true;
                       else {
+                        const failure = errorFromPayload(payload);
+                        if (failure) {
+                          providerError = failure;
+                          responseError = failure;
+                        }
                         const delta = deltaFromPayload("google", payload);
                         if (delta) {
                           full += delta;
@@ -1578,6 +1786,39 @@ export const Route = createFileRoute("/api/study")({
               if (!roundCompleted) break;
             }
 
+            // A provider that answered 200 but ended with no usable text must
+            // not doom the run: every OTHER provider family gets one chance at
+            // the same request (same prompt, same deadline) before it fails.
+            if (!full.trim() && servedFamily) {
+              const failedFamily = servedFamily;
+              upstream = null;
+              await runAcquisition(failedFamily);
+              if (upstream) {
+                console.error(
+                  `[study] ${failedFamily} produced no text — retrying the run via ${source} (${servedModel || "unknown model"})`,
+                );
+                // The replacement stream owns the run's state from here.
+                streamError = null;
+                sawDone = false;
+                finishReason = null;
+                rawBody = "";
+                await pump(upstream, source);
+                servedFamily = familyOf(source);
+              } else {
+                console.error(
+                  `[study] ${failedFamily} produced no text and no other provider could serve the run`,
+                );
+              }
+            }
+
+            // The provider's own failure words beat any generic description.
+            if (!full.trim() && providerError && streamError === null) {
+              streamError = providerError;
+            }
+            if (!full.trim() && !providerError && finishReason === "no_content") {
+              providerError = "the provider finished with no content";
+              streamError = providerError;
+            }
             // Never report a Gemini stream as complete without a terminal signal.
             if (source === "google" && !sawDone && !finishReason && streamError === null) {
               streamError = "Gemini did not confirm that the answer finished";
@@ -1597,6 +1838,7 @@ export const Route = createFileRoute("/api/study")({
               streamCompleted,
               requestedParts: data.parts as MarkPart[] | undefined,
               quotaFailure: gatewayStatus === 402,
+              emptyReason: providerError ?? undefined,
             });
 
             if (!decision.persist && decision.marker) {
