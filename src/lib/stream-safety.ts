@@ -170,15 +170,34 @@ export function incompleteReasonFor(text: string): string | null {
     return "The AI allowance ran out while this was being written, so nothing was saved. No paid fallback was used.";
   }
   if (text.includes(INCOMPLETE_MARKER)) {
-    return "The answer stopped before it was complete, so it was not saved as a result. Try again.";
+    // The route appends its precise cause on the same line as the sentinel —
+    // `[[study-stream-incomplete]] (no text was produced)` — so it is surfaced
+    // here: the user is told WHY the run failed, not only that it did.
+    const detail = /\[\[study-stream-incomplete\]\][ \t]*\(([^\n]*)\)/.exec(text)?.[1]?.trim();
+    if (detail === "no text was produced") {
+      return "The AI returned no text for this run, so it was not saved as a result. Try again.";
+    }
+    return detail
+      ? `The answer stopped before it was complete (${detail}), so it was not saved as a result. Try again.`
+      : "The answer stopped before it was complete, so it was not saved as a result. Try again.";
   }
   return null;
 }
 
-/** Remove any failure sentinels before the text is displayed, exported or stored. */
+/**
+ * Remove any failure sentinels before the text is displayed, exported or stored.
+ *
+ * The route writes the sentinel as `[[study-stream-incomplete]] (reason)` — the
+ * parenthetical cause rides on the SAME line — so the pattern has to cover that
+ * suffix. Matching only the bare sentinel at the very end (what this did) left
+ * the raw `[[study-stream-incomplete]] (no text was produced)` in the streamed
+ * text, and the Answer & marking tab rendered it verbatim next to the error.
+ * A sentinel quoted mid-answer is still never touched: the match only applies
+ * at the end of the text.
+ */
 export function stripMarkers(text: string): string {
   return text
-    .replace(new RegExp(`\\n*\\s*\\[\\[study-stream-(?:incomplete|quota)\\]\\]\\s*$`), "")
+    .replace(/\n*\s*\[\[study-stream-(?:incomplete|quota)\]\](?:\s*\([^\n]*\))?\s*$/, "")
     .trimEnd();
 }
 

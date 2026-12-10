@@ -1,6 +1,7 @@
 // Global store for AI runs. Streaming continues even when the user switches
 // tabs or notebooks; state is persisted so a reload keeps the conversation.
 import { getCachedVerdict, putCachedVerdict } from "@/lib/marking-cache";
+import { stripMarkers } from "@/lib/stream-safety";
 import { streamStudyQuery, type StudyRequest } from "@/lib/study-stream";
 
 export type Turn = {
@@ -28,17 +29,22 @@ function load(): State {
       // Its partial text stays visible for reference, but it is a FAILURE, not a
       // completed answer — that is what stops half a marking verdict from being
       // treated (and re-used) as a result.
-      parsed[key] = (parsed[key] ?? []).map((turn) =>
-        turn.status === "streaming"
+      parsed[key] = (parsed[key] ?? []).map((turn) => {
+        // Answers persisted by older builds can still carry the raw failure
+        // sentinel (`[[study-stream-incomplete]] (reason)`); strip it on load
+        // so it never renders in the answer card again.
+        const answer = stripMarkers(turn.answer ?? "");
+        const cleaned = answer === (turn.answer ?? "") ? turn : { ...turn, answer };
+        return cleaned.status === "streaming"
           ? {
-              ...turn,
+              ...cleaned,
               status: "error",
-              error: turn.answer
+              error: cleaned.answer
                 ? "Interrupted mid-answer — this was not completed and was not saved as a result."
                 : "Interrupted before the answer arrived.",
             }
-          : turn,
-      );
+          : cleaned;
+      });
     }
     return parsed;
   } catch {

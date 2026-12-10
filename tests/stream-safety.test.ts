@@ -214,6 +214,49 @@ test("stripMarkers only removes a trailing sentinel, never one quoted mid-answer
   assert.equal(stripMarkers(`Real answer.\n\n${INCOMPLETE_MARKER}`), "Real answer.");
 });
 
+test("the sentinel plus the route's trailing reason never reaches the rendered answer", () => {
+  // The route appends `[[study-stream-incomplete]] (reason)` — the reason rides
+  // on the SAME line, so a pattern that only knows the bare sentinel leaves the
+  // raw marker in the streamed text (the Answer & marking tab then rendered
+  // `[[study-stream-incomplete]] (no text was produced)` verbatim).
+  const NL = "\n";
+  const noText = `${INCOMPLETE_MARKER} (no text was produced)`;
+  assert.equal(stripMarkers(`Real answer.${NL}${NL}${noText}`), "Real answer.");
+  assert.equal(
+    stripMarkers(`${NL}${NL}${noText}`),
+    "",
+    "an empty run must render as an empty answer, never as the raw sentinel",
+  );
+  assert.equal(
+    stripMarkers(`Half a report.${NL}${NL}${QUOTA_MARKER} (the stream was interrupted)`),
+    "Half a report.",
+  );
+  assert.ok(
+    hasIncompleteMarker(`x${NL}${NL}${noText}`),
+    "detection still works — only the displayed text is cleaned",
+  );
+});
+
+test("the tail reason is surfaced to the user instead of a blanket failure line", () => {
+  const NL = "\n";
+  const noText = incompleteReasonFor(`${NL}${NL}${INCOMPLETE_MARKER} (no text was produced)`) ?? "";
+  assert.match(noText, /no text/);
+  assert.match(noText, /not saved as a result/);
+
+  const cutOff =
+    incompleteReasonFor(
+      `Half a report.${NL}${NL}${INCOMPLETE_MARKER} (the output stopped inside a table row)`,
+    ) ?? "";
+  assert.match(cutOff, /the output stopped inside a table row/);
+  assert.match(cutOff, /not saved as a result/);
+
+  // A bare sentinel (what older builds appended) keeps the original wording.
+  assert.equal(
+    incompleteReasonFor(`Real answer.${NL}${NL}${INCOMPLETE_MARKER}`),
+    "The answer stopped before it was complete, so it was not saved as a result. Try again.",
+  );
+});
+
 test("a 402 is reported as exhausted allowance and never as a paid purchase", () => {
   const notice = quotaNotice(402, { personalKeys: {} });
   assert.equal(notice.kind, "quota");
